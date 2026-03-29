@@ -1,0 +1,17 @@
+# Projects built by nebula
+*_app/
+*_project/
+
+# Python
+__pycache__/
+*.pyc
+*.db
+venv/
+.env
+
+# Node
+node_modules/
+*.log
+
+# Nebula cache
+.nebula_project

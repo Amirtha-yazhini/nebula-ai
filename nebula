@@ -1,0 +1,723 @@
+#!/usr/bin/env bash
+# ╔══════════════════════════════════════════════════════════╗
+# ║  NEBULA — Universal AI Coding CLI  v1.0.0               ║
+# ╚══════════════════════════════════════════════════════════╝
+
+set -uo pipefail
+
+# ── resolve real path (follow symlinks) ───────────────────────
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$SOURCE"
+done
+NEBULA_DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+
+# ── source modules ─────────────────────────────────────────────
+source "$NEBULA_DIR/llm/router.sh"
+source "$NEBULA_DIR/tools/file_tools.sh"
+source "$NEBULA_DIR/tools/bash_tools.sh"
+source "$NEBULA_DIR/tools/git_tools.sh"
+source "$NEBULA_DIR/agent/memory.sh"
+source "$NEBULA_DIR/agent/planner.sh"
+source "$NEBULA_DIR/agent/project.sh"
+source "$NEBULA_DIR/tools/search.sh"
+
+# ── helpers ────────────────────────────────────────────────────
+divider() { echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"; }
+
+NEBULA_VERSION="3.0.0"
+
+cmd_version() {
+  echo ""
+  echo "  NEBULA v${NEBULA_VERSION} -- Universal AI Coding Agent"
+  divider
+  echo "  Provider: $(config_get NEBULA_PROVIDER)"
+  echo "  Model:    $(config_get NEBULA_MODEL)"
+  echo "  Dir:      $NEBULA_DIR"
+  echo ""
+}
+
+cmd_clear() {
+  rm -f "$NEBULA_CONFIG_DIR/history.jsonl"
+  rm -f "$NEBULA_CONFIG_DIR/.last_response"
+  echo "  [OK] Context cleared"
+}
+
+banner() {
+cat <<'EOF'
+
+  _   _      _           _
+ | \ | | ___| |__  _   _| | __ _
+ |  \| |/ _ \ '_ \| | | | |/ _` |
+ | |\  |  __/ |_) | |_| | | (_| |
+ |_| \_|\___|_.__/ \__,_|_|\__,_|
+
+ Universal AI Coding CLI  v1.0.0
+ Type 'nebula help' for commands.
+
+EOF
+}
+
+show_help() {
+cat <<'EOF'
+
+NEBULA — Universal AI Coding CLI
+
+CORE
+  nebula ask "<question>"              Ask the AI anything
+  nebula deps <file>                   Scan file and auto-install all missing modules
+  nebula install [file]                Install project deps or scan a file
+  nebula fix <file>                    Find and fix bugs
+  nebula edit <file> "<instructions>"  Edit file with AI
+  nebula generate "<desc>" [file]      Generate code (auto-saves if file given)
+  nebula save <file>                   Save last response as code file
+
+FILE
+  nebula read <file>                   View file with line numbers
+  nebula write <file> "<content>"      Write content to file
+  nebula files [dir]                   List files
+  nebula search "<query>" [dir]        Search codebase
+  nebula map [dir]                     File tree
+
+TERMINAL
+  nebula run "<command>"               Run shell command
+  nebula build                         Run project build
+  nebula test                          Run project tests
+  nebula install                       Install dependencies
+
+GIT
+  nebula status                        Git status
+  nebula diff [file]                   Git diff
+  nebula log [n]                       Git log
+  nebula commit "<message>"            Stage all and commit
+  nebula review                        AI review of current diff
+
+MODEL & PROVIDER
+  nebula provider <name>               Switch provider
+  nebula model <name>                  Switch model
+  nebula models                        List models
+  nebula key <provider> <key>          Set API key
+
+AGENT
+  nebula plan "<task>"                 Generate task plan
+  nebula agent "<task>"                Run autonomous agent
+
+CONTEXT
+  nebula search "<query>"          Search the web via DuckDuckGo
+  nebula version-check <pkg>       Check latest npm/pypi version
+  nebula clear                         Clear history
+  nebula history                       Show history
+  nebula context                       Show config & context
+
+UTILITY
+  nebula config                        Show config
+  nebula version                       Show version
+  nebula help                          Show this help
+
+NATURAL LANGUAGE
+  nebula "<anything>"                  Plain English task
+
+EXAMPLES
+  nebula ask "how does async/await work?"
+  nebula fix server.py
+  nebula generate "a Flask REST API with JWT auth" api.py
+  nebula edit app.js "add input validation to login route"
+  nebula run "docker compose up -d"
+  nebula commit "add authentication"
+  nebula provider anthropic
+  nebula model claude-3-5-sonnet-20241022
+
+EOF
+}
+
+# ── detect file extension from language/description ───────────
+detect_extension() {
+  local desc="${1,,}"  # lowercase
+  case "$desc" in
+    *python*|*flask*|*django*|*fastapi*|*\.py*) echo "py" ;;
+    *javascript*|*node*|*express*|*react*|*\.js*) echo "js" ;;
+    *typescript*|*\.ts*) echo "ts" ;;
+    *golang*|*" go "*|*\.go*) echo "go" ;;
+    *rust*|*\.rs*) echo "rs" ;;
+    *java*|*spring*|*\.java*) echo "java" ;;
+    *bash*|*shell*|*\.sh*) echo "sh" ;;
+    *ruby*|*rails*|*\.rb*) echo "rb" ;;
+    *php*|*laravel*|*\.php*) echo "php" ;;
+    *c++*|*cpp*|*\.cpp*) echo "cpp" ;;
+    *" c "*|*\.c\ *) echo "c" ;;
+    *html*|*\.html*) echo "html" ;;
+    *css*|*\.css*) echo "css" ;;
+    *sql*|*database*|*\.sql*) echo "sql" ;;
+    *) echo "txt" ;;
+  esac
+}
+
+# ── commands ───────────────────────────────────────────────────
+
+cmd_ask() {
+  if [[ $# -eq 0 ]]; then echo '[nebula] Usage: nebula ask "<question>"'; return; fi
+  printf '\n'
+  llm_request "$*" || true
+}
+
+cmd_explain() {
+  [[ $# -eq 0 ]] && { echo "[nebula] Usage: nebula explain <file>"; return; }
+  [[ ! -f "$1" ]] && { echo "[nebula] File not found: $1"; return; }
+  local content; content=$(cat "$1")
+  printf '\n[nebula] Explaining %s...\n\n' "$1"
+  llm_request "Explain this code from '$1' clearly and concisely:
+
+\`\`\`
+$content
+\`\`\`" || true
+}
+
+cmd_fix() {
+  [[ $# -eq 0 ]] && { echo "[nebula] Usage: nebula fix <file>"; return; }
+  [[ ! -f "$1" ]] && { echo "[nebula] File not found: $1"; return; }
+  local content; content=$(cat "$1")
+  printf '\n[nebula] Analyzing %s...\n\n' "$1"
+  llm_request "Analyze this code from '$1' for bugs and issues. Explain what is wrong and provide the corrected code.
+
+\`\`\`
+$content
+\`\`\`" || true
+}
+
+cmd_edit() {
+  [[ $# -lt 2 ]] && { echo '[nebula] Usage: nebula edit <file> "<instructions>"'; return; }
+  local file="$1"; shift
+  [[ ! -f "$file" ]] && { echo "[nebula] File not found: $file"; return; }
+  local content; content=$(cat "$file")
+  printf '\n[nebula] Editing %s...\n\n' "$file"
+  llm_request "Apply these changes to '$file': $*
+
+Current content:
+\`\`\`
+$content
+\`\`\`
+
+Output ONLY the complete updated file with no explanation." || true
+}
+
+cmd_generate() {
+  [[ $# -eq 0 ]] && { echo '[nebula] Usage: nebula generate "<description>" [output_file]'; return; }
+
+  local desc="$1"
+  local outfile="${2:-}"
+
+  # Auto-detect output filename if not given
+  if [[ -z "$outfile" ]]; then
+    local ext
+    ext=$(detect_extension "$desc")
+    # Make a clean filename from description
+    outfile=$(echo "$desc" | tr '[:upper:]' '[:lower:]' | \
+      sed 's/[^a-z0-9 ]//g' | tr ' ' '_' | cut -c1-30 | sed 's/_*$//')
+    outfile="${outfile}.${ext}"
+    echo "[nebula] Will save to: $outfile"
+  fi
+
+  printf '\n[nebula] Generating code...\n\n'
+
+  llm_request "Generate complete, working code for: $desc
+
+Rules:
+- Output ONLY raw code, no markdown fences, no explanation outside comments
+- Include helpful comments inside the code
+- Make it production-quality and complete
+- Do not wrap in backticks or markdown" || true
+
+  local last_resp="$NEBULA_CONFIG_DIR/.last_response"
+
+  if [[ -f "$last_resp" ]] && [[ -s "$last_resp" ]]; then
+    tool_extract_and_save "$last_resp" "$outfile"
+
+    # Validate syntax
+    echo ""
+    tool_validate_syntax "$outfile"
+
+    echo ""
+    echo "[nebula] Run with:"
+    local ext="${outfile##*.}"
+    case "$ext" in
+      py)   echo "  python3 $outfile" ;;
+      js)   echo "  node $outfile" ;;
+      sh)   echo "  bash $outfile" ;;
+      go)   echo "  go run $outfile" ;;
+      rs)   echo "  rustc $outfile && ./${outfile%.rs}" ;;
+      rb)   echo "  ruby $outfile" ;;
+      php)  echo "  php $outfile" ;;
+      *)    echo "  ./$outfile" ;;
+    esac
+  fi
+}
+
+cmd_save() {
+  [[ $# -eq 0 ]] && { echo "[nebula] Usage: nebula save <filename>"; return; }
+  local last_resp="$NEBULA_CONFIG_DIR/.last_response"
+  [[ ! -f "$last_resp" ]] && { echo "[nebula] No response to save."; return; }
+  tool_extract_and_save "$last_resp" "$1"
+  tool_validate_syntax "$1"
+}
+
+cmd_read() {
+  [[ $# -eq 0 ]] && { echo "[nebula] Usage: nebula read <file>"; return; }
+  tool_read_file "$1"
+}
+
+cmd_write() {
+  [[ $# -lt 2 ]] && { echo '[nebula] Usage: nebula write <file> "<content>"'; return; }
+  local file="$1"; shift
+  tool_write_file "$file" "$*"
+}
+
+cmd_files()  { tool_list_files "${1:-.}"; }
+cmd_map()    { tool_map_project "${1:-.}"; }
+
+cmd_search() {
+  [[ $# -eq 0 ]] && { echo '[nebula] Usage: nebula search "<query>" [dir]'; return; }
+  printf '\n[nebula] Searching for "%s"...\n\n' "$1"
+  tool_search_files "$1" "${2:-.}"
+}
+
+cmd_run_bash() {
+  [[ $# -eq 0 ]] && { echo '[nebula] Usage: nebula run "<command>"'; return; }
+  tool_run_command "$*"
+}
+
+cmd_run() {
+  local service="${1:-}"
+  case "$service" in
+    backend|frontend)
+      run_service "$service"
+      ;;
+    "")
+      echo ""
+      echo "Usage:"
+      echo "  nebula run backend    — run backend with auto error fix"
+      echo "  nebula run frontend   — run frontend with auto error fix"
+      echo ""
+      echo "Open 2 terminals and run one in each."
+      ;;
+    *)
+      # fallback to bash execution
+      cmd_run_bash "$@"
+      ;;
+  esac
+}
+
+cmd_build()   { tool_build; }
+cmd_test()    { tool_run_tests; }
+
+cmd_install() {
+  # If a file is given, scan and install its dependencies
+  if [[ $# -gt 0 && -f "$1" ]]; then
+    cmd_deps "$1"
+  else
+    tool_install_deps
+  fi
+}
+
+# nebula deps <file> — scan file and install all missing modules
+cmd_deps() {
+  [[ $# -eq 0 ]] && { echo "[nebula] Usage: nebula deps <file>"; return; }
+  local file="$1"
+  [[ ! -f "$file" ]] && { echo "[nebula] File not found: $file"; return; }
+
+  local ext="${file##*.}"
+
+  echo "[nebula] Scanning $file for dependencies..."
+  divider
+
+  case "$ext" in
+    py)
+      # Parse imports with Python AST — reliable, handles all import styles
+      local all_imports
+      all_imports=$(python3 - "$file" << 'PYEOF'
+import ast, sys, importlib.util
+
+with open(sys.argv[1]) as f:
+    source = f.read()
+
+try:
+    tree = ast.parse(source)
+except SyntaxError as e:
+    print(f"# SyntaxError: {e}", file=sys.stderr)
+    sys.exit(1)
+
+imports = set()
+for node in ast.walk(tree):
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            imports.add(alias.name.split('.')[0])
+    elif isinstance(node, ast.ImportFrom):
+        if node.module:
+            imports.add(node.module.split('.')[0])
+
+stdlib = sys.stdlib_module_names if hasattr(sys, 'stdlib_module_names') else set()
+
+for mod in sorted(imports):
+    if mod in stdlib or mod.startswith('_'):
+        continue
+    found = importlib.util.find_spec(mod) is not None
+    status = "installed" if found else "MISSING"
+    print(f"{mod}:{status}")
+PYEOF
+)
+
+      local missing=()
+      echo "$all_imports" | while IFS=: read -r mod status; do
+        if [[ "$status" == "installed" ]]; then
+          echo "  ✓ $mod (already installed)"
+        elif [[ "$status" == "MISSING" ]]; then
+          echo "  ✗ $mod (missing — installing...)"
+          pip3 install "$mod" -q --break-system-packages \
+            && echo "  ✓ $mod installed" \
+            || echo "  ✗ $mod failed — try: pip3 install $mod"
+        fi
+      done
+      ;;
+
+    js|ts)
+      # Parse require/import statements
+      echo "[nebula] Scanning JS/TS imports..."
+      local pkgs
+      pkgs=$(grep -oP "(?<=require\()['\"]([^'\"]+)['\"]|(?<=from )['\"]([^'\"./][^'\"]*)['\"]" "$file" \
+        | tr -d "'\"\`" | sort -u)
+      if [[ -z "$pkgs" ]]; then
+        echo "  No external packages found."
+      else
+        echo "$pkgs" | while read -r pkg; do
+          echo "  Installing: $pkg"
+          npm install "$pkg" -q && echo "  ✓ $pkg" || echo "  ✗ $pkg"
+        done
+      fi
+      ;;
+
+    rb)
+      echo "[nebula] Scanning Ruby requires..."
+      grep -oP "(?<=require ')[^']+" "$file" | while read -r gem; do
+        gem install "$gem" && echo "  ✓ $gem" || echo "  ✗ $gem"
+      done
+      ;;
+
+    *)
+      echo "[nebula] Auto-install not supported for .$ext files."
+      echo "[nebula] Try: nebula install (detects package manager)"
+      ;;
+  esac
+
+  divider
+  echo "[nebula] Done. Run with: nebula exec $file"
+}
+cmd_status()  { tool_git_status; }
+cmd_log()     { tool_git_log "${1:-10}"; }
+
+cmd_diff() {
+  tool_git_diff "${1:-}" "${2:-}"
+}
+
+cmd_commit() {
+  [[ $# -eq 0 ]] && { echo '[nebula] Usage: nebula commit "<message>"'; return; }
+  tool_git_commit "$*"
+}
+
+cmd_review() {
+  tool_git_check || return
+  local diff
+  diff=$(git diff 2>/dev/null)
+  [[ -z "$diff" ]] && diff=$(git diff --cached 2>/dev/null)
+  [[ -z "$diff" ]] && { echo "[nebula] No changes to review."; return; }
+  printf '\n[nebula] Reviewing diff...\n\n'
+  llm_request "Review this git diff. Check for bugs, security issues, code quality. Suggest improvements.
+
+\`\`\`diff
+$diff
+\`\`\`" || true
+}
+
+cmd_provider() {
+  if [[ $# -eq 0 ]]; then
+    echo "[nebula] Provider : $(config_get NEBULA_PROVIDER)"
+    echo "[nebula] Model    : $(config_get NEBULA_MODEL)"
+    return
+  fi
+  case "$1" in
+    openrouter|openai|anthropic|gemini|local)
+      config_set NEBULA_PROVIDER "$1"
+      echo "[nebula] Provider: $1"
+      ;;
+    *)
+      echo "[nebula] Valid providers: openrouter, openai, anthropic, gemini, local"
+      ;;
+  esac
+}
+
+cmd_model() {
+  if [[ $# -eq 0 ]]; then
+    echo "[nebula] Model: $(config_get NEBULA_MODEL)"
+    return
+  fi
+  config_set NEBULA_MODEL "$1"
+  echo "[nebula] Model: $1"
+}
+
+cmd_key() {
+  [[ $# -lt 2 ]] && { echo "[nebula] Usage: nebula key <provider> <api-key>"; return; }
+  local cfg_key="NEBULA_KEY_$(echo "$1" | tr '[:lower:]' '[:upper:]')"
+  config_set "$cfg_key" "$2"
+  echo "[nebula] Key set for: $1"
+}
+
+cmd_models() {
+cat <<'EOF'
+
+COMMON FREE MODELS (OpenRouter)
+  arcee-ai/trinity-large-preview:free
+  deepseek/deepseek-chat-v3-0324:free
+  google/gemini-2.0-flash-exp:free
+  meta-llama/llama-4-maverick:free
+  mistralai/mistral-7b-instruct:free
+
+PAID MODELS
+  openai/gpt-4o                        (OpenRouter/OpenAI)
+  anthropic/claude-3-5-sonnet          (OpenRouter/Anthropic)
+  google/gemini-1.5-pro                (OpenRouter/Gemini)
+  deepseek/deepseek-coder              (OpenRouter)
+
+LOCAL (Ollama)
+  codellama / llama3 / mistral / deepseek-coder
+
+USAGE
+  nebula provider openrouter
+  nebula model arcee-ai/trinity-large-preview:free
+  nebula key openrouter sk-or-...
+
+EOF
+}
+
+cmd_summary() {
+  local files; files=$(tool_list_files "." 2 | head -30 | tr '\n' ' ')
+  printf '\n[nebula] Generating project summary...\n\n'
+  llm_request "Summarize this project based on its files. What does it do? What's the tech stack?
+
+Files: $files" || true
+}
+
+cmd_plan()    { agent_plan "$*"; }
+cmd_agent()   { agent_run "$*"; }
+cmd_clear()   { agent_clear_history; }
+cmd_history() { agent_show_history "${1:-20}"; }
+
+cmd_context() {
+  local hcount=0
+  [[ -f "$HOME/.nebula/history.jsonl" ]] && hcount=$(wc -l < "$HOME/.nebula/history.jsonl" | tr -d ' ')
+  cat <<EOF
+
+[nebula] Context
+  Provider  : $(config_get NEBULA_PROVIDER)
+  Model     : $(config_get NEBULA_MODEL)
+  History   : $hcount messages
+  Directory : $(pwd)
+  Config    : $HOME/.nebula/config
+
+EOF
+}
+
+cmd_config() {
+  config_init
+  echo "[nebula] $HOME/.nebula/config"
+  divider
+  while IFS= read -r line; do
+    if [[ "$line" == *KEY*=?* ]]; then
+      local k="${line%%=*}" v="${line#*=}"
+      [[ ${#v} -gt 8 ]] && v="${v:0:8}...${v: -4}"
+      echo "${k}=${v}"
+    else
+      echo "$line"
+    fi
+  done < "$HOME/.nebula/config"
+}
+
+cmd_exec() {
+  [[ $# -eq 0 ]] && { echo "[nebula] Usage: nebula exec <file>"; return; }
+  local file="$1"
+  [[ ! -f "$file" ]] && { echo "[nebula] File not found: $file"; return; }
+
+  local ext="${file##*.}"
+  local max_attempts=5
+  local attempt=1
+
+  while (( attempt <= max_attempts )); do
+    echo ""
+    echo "[nebula] ── Attempt $attempt/$max_attempts ── Running: $file"
+    divider
+
+    # Auto-install missing Python modules before running
+    if [[ "$ext" == "py" ]]; then
+      local missing_mods
+      missing_mods=$(python3 -c "
+import ast, sys, importlib.util, subprocess
+
+with open(sys.argv[1]) as f:
+    source = f.read()
+
+try:
+    tree = ast.parse(source)
+except:
+    sys.exit(0)
+
+imports = set()
+for node in ast.walk(tree):
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            imports.add(alias.name.split('.')[0])
+    elif isinstance(node, ast.ImportFrom):
+        if node.module:
+            imports.add(node.module.split('.')[0])
+
+stdlib = sys.stdlib_module_names if hasattr(sys, 'stdlib_module_names') else set()
+missing = []
+for mod in imports:
+    if mod in stdlib:
+        continue
+    if importlib.util.find_spec(mod) is None:
+        missing.append(mod)
+
+print(' '.join(missing))
+" "$file" 2>/dev/null || true)
+
+      if [[ -n "$missing_mods" ]]; then
+        echo "[nebula] Installing missing modules: $missing_mods"
+        for mod in $missing_mods; do
+          pip3 install "$mod" -q --break-system-packages && echo "[nebula] ✓ Installed: $mod" || echo "[nebula] ✗ Failed: $mod"
+        done
+        echo ""
+      fi
+    fi
+
+    # Run the file and capture output + error
+    local stdout_file stderr_file
+    stdout_file=$(mktemp)
+    stderr_file=$(mktemp)
+
+    case "$ext" in
+      py)  python3 "$file" 2>"$stderr_file" | tee "$stdout_file" ;;
+      js)  node "$file" 2>"$stderr_file" | tee "$stdout_file" ;;
+      sh)  bash "$file" 2>"$stderr_file" | tee "$stdout_file" ;;
+      go)  go run "$file" 2>"$stderr_file" | tee "$stdout_file" ;;
+      rb)  ruby "$file" 2>"$stderr_file" | tee "$stdout_file" ;;
+      php) php "$file" 2>"$stderr_file" | tee "$stdout_file" ;;
+      *)   bash "$file" 2>"$stderr_file" | tee "$stdout_file" ;;
+    esac
+
+    local exit_code=${PIPESTATUS[0]}
+    local stderr_out
+    stderr_out=$(cat "$stderr_file")
+    rm -f "$stdout_file" "$stderr_file"
+
+    divider
+
+    if [[ $exit_code -eq 0 ]]; then
+      echo "[nebula] ✓ Ran successfully!"
+      return 0
+    fi
+
+    # It failed — show error
+    echo ""
+    echo "[nebula] ✗ Error (exit $exit_code):"
+    echo "$stderr_out"
+
+    if (( attempt >= max_attempts )); then
+      echo ""
+      echo "[nebula] Max attempts reached. Could not fix automatically."
+      return 1
+    fi
+
+    # Ask AI to fix it
+    echo ""
+    echo "[nebula] Sending error to AI for fix..."
+    divider
+
+    local file_content
+    file_content=$(cat "$file")
+
+    llm_request "This code crashed with an error. Fix it and return ONLY the corrected code with no markdown, no backticks, no explanation.
+
+File: $file
+Error:
+$stderr_out
+
+Current code:
+$file_content" || true
+
+    local last_resp="$NEBULA_CONFIG_DIR/.last_response"
+    if [[ -f "$last_resp" ]] && [[ -s "$last_resp" ]]; then
+      tool_extract_and_save "$last_resp" "$file"
+      echo "[nebula] File updated. Retrying..."
+    else
+      echo "[nebula] AI gave no response. Stopping."
+      return 1
+    fi
+
+    (( attempt++ ))
+  done
+}
+
+# ── main ───────────────────────────────────────────────────────
+main() {
+  config_init
+
+  [[ $# -eq 0 ]] && { banner; return; }
+
+  local cmd="$1"; shift
+
+  case "$cmd" in
+    ask)      cmd_ask "$@" ;;
+    explain)  cmd_explain "$@" ;;
+    fix)      cmd_fix "$@" ;;
+    edit)     cmd_edit "$@" ;;
+    generate) cmd_generate "$@" ;;
+    save)     cmd_save "$@" ;;
+    exec)     cmd_exec "$@" ;;
+    read)     cmd_read "$@" ;;
+    write)    cmd_write "$@" ;;
+    files)    cmd_files "$@" ;;
+    search)   cmd_websearch "$@" ;;
+    map)      cmd_map "$@" ;;
+    run)      cmd_run "$@" ;;
+    build)    cmd_build ;;
+    test)     cmd_test ;;
+    install)  cmd_install "$@" ;;
+    deps)     cmd_deps "$@" ;;
+    status)   cmd_status ;;
+    diff)     cmd_diff "$@" ;;
+    log)      cmd_log "$@" ;;
+    commit)   cmd_commit "$@" ;;
+    review)   cmd_review ;;
+    provider) cmd_provider "$@" ;;
+    model)    cmd_model "$@" ;;
+    models)   cmd_models ;;
+    key)      cmd_key "$@" ;;
+    summary)  cmd_summary ;;
+    project)  cmd_project "$@" ;;
+    agent)    cmd_agent "$@" ;;
+    task)     cmd_agent "$@" ;;
+    clear)    cmd_clear ;;
+    history)  cmd_history "$@" ;;
+    context)  cmd_context ;;
+    config)   cmd_config ;;
+    version)  cmd_version ;;
+    help|--help|-h) show_help ;;
+    *)
+      # Natural language mode
+      local full="$cmd"
+      [[ $# -gt 0 ]] && full="$cmd $*"
+      printf '\n'
+      llm_request "$full" || true
+      ;;
+  esac
+}
+
+main "$@"
